@@ -1,0 +1,50 @@
+From b0d2c19f27e32a204b2052575b22436feccf7dd2 Mon Sep 17 00:00:00 2001
+In-Reply-To: <20261107050514-failed-7.3-e2859566ffbc@kernel.org>
+References: <20261107050514-failed-7.3-e2859566ffbc@kernel.org>
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sun, 22 Nov 2026 04:28:50 +0800
+Subject: [PATCH 7.3.y 0/2] sched_ext: Queue the kick_sync wait from set_next_task_scx()
+To: stable@vger.kernel.org
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+    Sasha Levin <sashal@kernel.org>,
+    Andrea Righi <arighi@nvidia.com>,
+    Tejun Heo <tj@kernel.org>,
+    Peter Zijlstra <peterz@infradead.org>,
+    sched-ext@lists.linux.dev
+
+This is the 7.3 backport of e2859566ffbc ("sched_ext: Queue the
+kick_sync wait from set_next_task_scx()"), which failed to apply
+(20261107050514-failed-7.3-e2859566ffbc@kernel.org).
+
+It goes on top of c72945693b90 ("sched: Restart fair hrtick after
+same-task repicks"), the prerequisite named in the upstream stable tag,
+which is already queued for 7.3.6
+(20261118150414.329622801@linuxfoundation.org). That commit adds the
+SNT_REPICK call that patch 1 queues the wait from.
+
+  1. e2859566ffbc itself. The conflict is context only: 7.3 lacks
+     scx_start_task_running() above set_next_task_scx(), so only the
+     kick_sync_wait_bal_cb() forward declaration is added there.
+  2. 3b1c7c74a6da ("sched/core: Avoid requeueing a singleton balance
+     callback"), the upstream fix for patch 1. It applies cleanly.
+
+Tested on 7.3.4 plus c72945693b90 in x86_64 VMs with KASAN, lockdep and
+SCHED_CORE. The kernel builds without warnings, the sched_ext selftests
+pass (32 passed, nohz_tick skipped) and dmesg is clean. In an 8-vCPU
+guest with SMT siblings and CPU hogs in separate core scheduling
+cookies, 49 runs of cyclic_kick_wait pass. The same setup didn't
+trigger the rq_pin_lock() warning on plain 7.3.4 either, so this is
+only regression tested. Both patches also apply to 7.3.5 plus
+c72945693b90.
+
+Andrea Righi (2):
+  sched_ext: Queue the kick_sync wait from set_next_task_scx()
+  sched/core: Avoid requeueing a singleton balance callback
+
+ kernel/sched/ext/ext.c | 50 ++++++++++++++++++++++++------------------
+ kernel/sched/sched.h   |  3 ++-
+ 2 files changed, 31 insertions(+), 22 deletions(-)
+
+-- 
+2.56.0
+

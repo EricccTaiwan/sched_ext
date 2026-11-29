@@ -1,0 +1,38 @@
+From 3ed992baa5536dc5853eb654d88a462cb555976c Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sat, 21 Nov 2026 13:23:03 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 0/2] sched_ext: Restart sub-scheds along with root on CPU hotplug
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+On CPU hotplug, root exits with SCX_ECODE_ACT_RESTART and its loader
+restarts it, but its sub-scheds exit with a zero exit code and their
+loaders stop. After one hotplug event, root is back and its sub-scheds
+are gone.
+
+Patch 1 passes the restart action on to the sub-scheds. Patch 2 makes a
+restarting scx_qmap sub-scheduler retry attaching while its parent
+isn't back yet.
+
+Tested in QEMU on x86-64 with KASAN and lockdep: with "scx_qmap" as root
+and "scx_qmap -c CGROUP" as a sub-sched, offlining and onlining a CPU
+now restarts both. The sched_ext selftests pass.
+
+Cheng-Yang Chou (2):
+  sched_ext: Pass the restart action on to exiting sub-scheds
+  sched_ext: scx_qmap: Retry attaching a restarting sub-scheduler
+
+ kernel/sched/ext/ext.c      | 31 ++++++++++++++++++++-----------
+ kernel/sched/ext/internal.h |  5 +++--
+ tools/sched_ext/scx_qmap.c  | 23 +++++++++++++++++++++--
+ 3 files changed, 44 insertions(+), 15 deletions(-)
+
+
+base-commit: d43078a237230fd8fb6bf082ff285c93d0ccd763
+-- 
+2.56.0
+

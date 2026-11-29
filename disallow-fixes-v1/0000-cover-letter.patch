@@ -1,0 +1,72 @@
+From 45d2efd0b14219b812c33b961be8dccf3c9d1926 Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sat, 21 Nov 2026 16:28:44 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 0/4] sched_ext: Fix p->scx.disallow enforcement
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Kuba Piecuch <jpiecuch@google.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+p->scx.disallow lets root's ops.init_task() keep a task out of
+SCHED_EXT. This series fixes the ways it goes wrong:
+
+- The flag isn't enforced until scx_enabled(), so a task can switch to
+  SCHED_EXT while the scheduler loads (patch 1). This is separate from
+  Kuba's fix for the same enable window [1], which is now in
+  for-7.4-fixes as 8e156b9218f9. The series is based on it.
+
+- When a task returns to root from a sub-sched, root's ops.init_task()
+  runs again and setting the flag there fails root (patch 2).
+
+- The flag is enforced directly, but every ops.init_task() starts with
+  it clear, so initializing a task for a sub-sched loses root's
+  decision, and a sub-sched that sets the flag is failed. Patch 3
+  records root's decision in a kernel-owned task flag instead, which
+  also keeps writes from other ops and a sched_setscheduler(2) racing
+  with a task's return to root from changing it.
+
+- "scx_qmap -d PID" fails as soon as PID creates a thread (patch 4).
+
+Tested in QEMU on x86-64 with KASAN and lockdep: the sched_ext selftests
+pass, and each case below fails before the series and passes after it,
+with PID as the disallowed process and qa as /sys/fs/cgroup/qa:
+
+  patch 1: scx_qmap -p -d PID, with another thread calling
+           sched_setattr(PID, SCHED_EXT) in a loop during the load
+  patch 2: scx_qmap -d PID; scx_qmap -c qa
+           move PID into qa and back, or stop the sub-sched while PID
+           is in qa
+  patch 3: scx_qmap -p -d PID; scx_qmap -p -c qa
+           move PID into qa, then sched_setscheduler(PID, SCHED_EXT)
+           move PID in and out of qa while three processes keep calling
+           sched_setscheduler(PID, SCHED_EXT)
+           with -J init-fail on root, rename PID to qmfail_v in qa so
+           that moving it back fails, then sched_setscheduler(PID,
+           SCHED_EXT)
+           scx_qmap; scx_qmap -d PID -c qa, with PID in qa
+  patch 4: scx_qmap -d PID, where PID creates a thread
+
+With patch 3, a sub-sched that clears the flag from ops.init_task() and
+ops.enqueue() (a test-only qmap change) can't let PID switch either.
+
+[1] https://lore.kernel.org/all/20261118102453.1315267-1-jpiecuch@google.com/
+
+Cheng-Yang Chou (4):
+  sched_ext: Enforce p->scx.disallow while the scheduler is loading
+  sched_ext: Don't fail root for re-homed disallowed non-SCHED_EXT tasks
+  sched_ext: Keep root's p->scx.disallow decision in a kernel-owned flag
+  sched_ext: scx_qmap: Don't set p->scx.disallow during fork
+
+ include/linux/sched/ext.h      | 11 ++++--
+ kernel/sched/ext/ext.c         | 70 ++++++++++++++++++++++------------
+ tools/sched_ext/scx_qmap.bpf.c |  3 +-
+ 3 files changed, 55 insertions(+), 29 deletions(-)
+
+
+base-commit: d43078a237230fd8fb6bf082ff285c93d0ccd763
+-- 
+2.56.0
+

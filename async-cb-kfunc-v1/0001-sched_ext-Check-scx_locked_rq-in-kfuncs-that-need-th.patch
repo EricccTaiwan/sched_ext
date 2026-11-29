@@ -1,0 +1,163 @@
+From 4a5b24f9fae0d72d63e02e033979b12c337a46dc Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Wed, 25 Nov 2026 02:09:12 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes] sched_ext: Check scx_locked_rq() in
+ kfuncs that need the op's rq lock
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Juntong Deng <juntong.deng@outlook.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+scx_kfunc_context_filter() decides at load time which kfuncs a program
+may call based on the op it is attached to. The verifier checks the
+kfunc calls of an async callback against the same program, so a
+bpf_timer callback set up in ops.dispatch() may call
+scx_bpf_dsq_move_to_local(). The callback later runs from hrtimer
+softirq without any rq lock held, and scx_bpf_dsq_move_to_local() moves
+a task to the stale rq of the CPU's dispatch context without locking it:
+
+  WARNING: inconsistent lock state
+  inconsistent {IN-HARDIRQ-W} -> {HARDIRQ-ON-W} usage.
+  ...
+   scx_consume_dispatch_q+0x53/0x210
+   scx_bpf_dsq_move_to_local___v2+0x129/0x2d0
+   bpf_prog_ea5b9489b41ac7e0_tmr_cb+0x53/0x88
+   bpf_timer_cb+0x83/0x140
+   __hrtimer_run_queues+0x15f/0x340
+
+after which the CPU hangs on an rq lock in try_to_wake_up(). In the same
+case, scx_bpf_sub_dispatch() dereferences the NULL scx_locked_rq(),
+scx_bpf_reenqueue_local() walks the local DSQ without its rq lock, and
+scx_bpf_dsq_insert() puts the task in the dispatch buffer, which keeps
+it without a reference until a later dispatch on the CPU flushes it.
+
+The runtime kf_mask check aborted the scheduler in these cases until
+commit 7cd9a5d7d4b7 ("sched_ext: Remove runtime kfunc mask
+enforcement") removed it. scx_locked_rq() is set only while an op runs
+with that rq locked, so it is NULL in any async callback. Check it in
+these kfuncs and abort the scheduler when it is NULL. ops.select_cpu()
+holds no rq lock, but its direct dispatches go through
+direct_dispatch_task and are not affected.
+
+Fixes: 7cd9a5d7d4b7 ("sched_ext: Remove runtime kfunc mask enforcement")
+Cc: stable@vger.kernel.org # v7.1+
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+The reproducer is scx_simple in FIFO mode plus a timer that ops.dispatch()
+arms once, with bpf_timer_init() in ops.init():
+
+static int tmr_cb(void *map, int *key, struct bpf_timer *timer)
+{
+	scx_bpf_dsq_move_to_local(SHARED_DSQ, 0);
+	bpf_timer_start(timer, 100 * 1000, 0);
+	return 0;
+}
+
+void BPF_STRUCT_OPS(tmrcb_dispatch, s32 cpu, struct task_struct *prev)
+{
+	u32 key = 0;
+	struct tmr *t;
+
+	if (!armed && (t = bpf_map_lookup_elem(&tmr_map, &key))) {
+		armed = true;
+		bpf_timer_set_callback(&t->timer, tmr_cb);
+		bpf_timer_start(&t->timer, 100 * 1000, 0);
+	}
+	scx_bpf_dsq_move_to_local(SHARED_DSQ, 0);
+}
+
+On for-next c26f480ed986 in a 4-vCPU lockdep VM with four CPU hogs, the
+first callback triggers the splat above and the CPU stays stuck until the
+VM is killed. With this patch, the scheduler is aborted with
+"scx_bpf_dsq_move_to_local___v2 called without a locked rq" and the VM
+keeps running.
+
+ kernel/sched/ext/ext.c      |  9 +++++++++
+ kernel/sched/ext/internal.h | 17 +++++++++++++++++
+ kernel/sched/ext/sub.c      |  3 +++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index a4a93ed97f7b..4ae550c8501f 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -10075,6 +10075,9 @@ static void scx_dsq_insert_commit(struct scx_sched *sch, struct task_struct *p,
+ 		return;
+ 	}
+ 
++	if (!__scx_kf_rq_locked(sch, "scx_bpf_dsq_insert[_vtime]()"))
++		return;
++
+ 	if (unlikely(dspc->cursor >= sch->dsp_max_batch)) {
+ 		scx_error(sch, "dispatch buffer overflow");
+ 		return;
+@@ -10480,6 +10483,9 @@ __bpf_kfunc bool scx_bpf_dsq_move_to_local___v2(u64 dsq_id, u64 enq_flags,
+ 	if (unlikely(!sch))
+ 		return false;
+ 
++	if (!scx_kf_rq_locked(sch))
++		return false;
++
+ 	if (!scx_vet_enq_flags(sch, SCX_DSQ_LOCAL, &enq_flags))
+ 		return false;
+ 
+@@ -10655,6 +10661,9 @@ __bpf_kfunc u32 scx_bpf_reenqueue_local(const struct bpf_prog_aux *aux)
+ 	if (unlikely(!sch))
+ 		return 0;
+ 
++	if (!scx_kf_rq_locked(sch))
++		return 0;
++
+ 	rq = cpu_rq(smp_processor_id());
+ 	lockdep_assert_rq_held(rq);
+ 
+diff --git a/kernel/sched/ext/internal.h b/kernel/sched/ext/internal.h
+index c77f62cd7bc9..2e6ff274bfb6 100644
+--- a/kernel/sched/ext/internal.h
++++ b/kernel/sched/ext/internal.h
+@@ -2497,6 +2497,23 @@ static inline void update_locked_rq(struct rq *rq)
+ 	__this_cpu_write(scx_locked_rq_state, rq);
+ }
+ 
++/*
++ * The verifier checks the kfunc calls of an async callback, e.g. a bpf_timer
++ * callback, against the op that the program is attached to, but the callback
++ * runs outside of that op without any rq lock held. Kfuncs which work on the rq
++ * the current op is locked to must check that there is one.
++ */
++static __always_inline bool __scx_kf_rq_locked(struct scx_sched *sch, const char *who)
++{
++	if (unlikely(!scx_locked_rq())) {
++		scx_error(sch, "%s called without a locked rq", who);
++		return false;
++	}
++	return true;
++}
++
++#define scx_kf_rq_locked(sch)	__scx_kf_rq_locked((sch), __func__)
++
+ #define SCX_HAS_OP(sch, op)	test_bit(SCX_OP_IDX(op), (sch)->has_op)
+ 
+ /*
+diff --git a/kernel/sched/ext/sub.c b/kernel/sched/ext/sub.c
+index 7c069a289766..c2e1227eea96 100644
+--- a/kernel/sched/ext/sub.c
++++ b/kernel/sched/ext/sub.c
+@@ -2786,6 +2786,9 @@ __bpf_kfunc bool scx_bpf_sub_dispatch(u64 cgroup_id, const struct bpf_prog_aux *
+ 	if (unlikely(!parent))
+ 		return false;
+ 
++	if (!scx_kf_rq_locked(parent))
++		return false;
++
+ 	child = scx_find_sub_sched(cgroup_id);
+ 
+ 	if (unlikely(!child))
+
+base-commit: d43078a237230fd8fb6bf082ff285c93d0ccd763
+-- 
+2.56.0
+

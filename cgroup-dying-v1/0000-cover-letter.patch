@@ -1,0 +1,67 @@
+From 274dcdab33ea6681ef976d4cfdcff0942411d3fe Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Fri, 27 Nov 2026 01:34:27 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 0/2] sched_ext: Fix scx_flatcg failures under cgroup churn
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Ching-Chun Huang <jserv@ccns.ncku.edu.tw>,
+    Chia-Ping Tsai <chia7712@gmail.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+Loading scx_flatcg while cgroups are being created and removed fails in
+two independent ways.
+
+  1: A removed cgroup stays online until its offline work runs, and the
+     load-time bulk init calls ops.cgroup_init() on it. BPF refuses to
+     create cgroup local storage for a dying cgroup, so scx_flatcg
+     returns -ENOMEM and the load fails. Patch 1 stops failing a
+     scheduler over an init error on a dying cgroup, in the bulk init
+     and in the sub-scheduler cgroup handover.
+
+  2: Since a3a81d247651 ("bpf: Cancel special fields on map value
+     recycle"), a deleted hash map element keeps its kptrs. scx_flatcg
+     deletes stash elements that still hold a cgv_node, and aborts when
+     a new cgroup reuses one. Patch 2 frees the node first.
+
+Tested in vng (4 vCPUs) on for-next 56e710e6a221. A C program kept
+moving tasks between cgroups, writing cpu.weight, cpu.max and cpu.idle,
+and creating and removing cgroups. Meanwhile, scx_flatcg was loaded for
+1s at a time in a loop:
+
+  without the series:     235/235 loads failed, ops.cgroup_init() -12
+  patch 1 only:           58/58 failed, "unexpected !NULL cgv_node stash"
+  patches 1 and 2:        57/57 loaded and unloaded cleanly
+
+On an otherwise idle system, unpatched scx_flatcg aborted within 150
+mkdir/rmdir pairs; with patch 2 it survived 400.
+
+For the sub-scheduler paths, scx_qmap was modified for testing to
+create cgroup storage in ops.cgroup_init() like scx_flatcg, while a loop
+kept creating and removing cgroups under the sub-scheduler's cgroup:
+
+  attaching a sub-scheduler:   unpatched 0/30 succeeded, patched 30/30
+  detaching a sub-scheduler:   unpatched killed the root 14/14 times,
+                               patched 0/15
+
+Attaching and detaching an unmodified scx_qmap sub-scheduler 20 times
+under the cgroup churn above showed no regression. The sched_ext
+selftests passed (41 passed, 3 skipped). enq_blocked couldn't load its
+test module, which was built for a different kernel config.
+
+Cheng-Yang Chou (2):
+  sched_ext: Don't fail on ops.cgroup_init() errors for dying cgroups
+  sched_ext/scx_flatcg: Free the stashed cgv_node when a cgroup exits
+
+ kernel/sched/ext/ext.c           | 21 +++++++++++++++++----
+ kernel/sched/ext/sub.c           | 15 +++++++++++++--
+ tools/sched_ext/scx_flatcg.bpf.c | 26 +++++++++++++++++++-------
+ 3 files changed, 49 insertions(+), 13 deletions(-)
+
+
+base-commit: d43078a237230fd8fb6bf082ff285c93d0ccd763
+-- 
+2.56.0
+

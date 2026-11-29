@@ -1,0 +1,121 @@
+From e16768b3ad0ac80eb71a36bee6d1000d870bae42 Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Wed, 28 Oct 2026 02:33:01 +0800
+Subject: [PATCH 6.18.y] Revert "sched_ext: Update demo schedulers and
+ selftests to use scx_bpf_task_set_dsq_vtime()"
+To: stable@vger.kernel.org
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+    Sasha Levin <sashal@kernel.org>,
+    Tejun Heo <tj@kernel.org>,
+    Andrea Righi <arighi@nvidia.com>,
+    Wanwu Li <liwanwu@kylinos.cn>,
+    sched-ext@lists.linux.dev
+
+This reverts commit 5dff82f1aa96, which is commit 6712c4fefca0 upstream.
+
+It came in with 6.18.53 as a Stable-dep-of commit 09d16f858022
+("sched_ext: Fix vtime delta loss in scx_flatcg cgroup migration"), but
+the kfunc it switches to was added in v6.19 by commit 3035addfaf28
+("sched_ext: Add scx_bpf_task_set_slice() and scx_bpf_task_set_dsq_vtime()")
+and isn't in 6.18. Since then scx_simple, scx_flatcg and the
+select_cpu_vtime selftest fail to build:
+
+  scx_simple.bpf.c:126:2: error: call to undeclared function 'scx_bpf_task_set_dsq_vtime'
+
+Go back to writing p->scx.dsq_vtime directly and keep the cgroup
+migration fix.
+
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+
+Tested on 6.18.58: scx_simple, scx_flatcg and the selftests build again.
+scx_simple and scx_flatcg load and run under load in a 4-CPU VM, and
+select_cpu_vtime passes 5/5.
+
+ tools/sched_ext/scx_flatcg.bpf.c                     | 12 +++++-------
+ tools/sched_ext/scx_simple.bpf.c                     |  6 ++----
+ .../selftests/sched_ext/select_cpu_vtime.bpf.c       |  6 ++----
+ 3 files changed, 9 insertions(+), 15 deletions(-)
+
+diff --git a/tools/sched_ext/scx_flatcg.bpf.c b/tools/sched_ext/scx_flatcg.bpf.c
+index d1fc6cb8206c..c07b3dd98097 100644
+--- a/tools/sched_ext/scx_flatcg.bpf.c
++++ b/tools/sched_ext/scx_flatcg.bpf.c
+@@ -551,11 +551,9 @@ void BPF_STRUCT_OPS(fcg_stopping, struct task_struct *p, bool runnable)
+ 	 * too much, determine the execution time by taking explicit timestamps
+ 	 * instead of depending on @p->scx.slice.
+ 	 */
+-	if (!fifo_sched) {
+-		u64 delta = scale_by_task_weight_inverse(p, SCX_SLICE_DFL - p->scx.slice);
+-
+-		scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime + delta);
+-	}
++	if (!fifo_sched)
++		p->scx.dsq_vtime +=
++			(SCX_SLICE_DFL - p->scx.slice) * 100 / p->scx.weight;
+ 
+ 	taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+ 	if (!taskc) {
+@@ -833,7 +831,7 @@ s32 BPF_STRUCT_OPS(fcg_init_task, struct task_struct *p,
+ 	if (!(cgc = find_cgrp_ctx(args->cgroup)))
+ 		return -ENOENT;
+ 
+-	scx_bpf_task_set_dsq_vtime(p, cgc->tvtime_now);
++	p->scx.dsq_vtime = cgc->tvtime_now;
+ 
+ 	return 0;
+ }
+@@ -933,7 +931,7 @@ void BPF_STRUCT_OPS(fcg_cgroup_move, struct task_struct *p,
+ 		return;
+ 
+ 	delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
+-	scx_bpf_task_set_dsq_vtime(p, to_cgc->tvtime_now + delta);
++	p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
+ }
+ 
+ s32 BPF_STRUCT_OPS_SLEEPABLE(fcg_init)
+diff --git a/tools/sched_ext/scx_simple.bpf.c b/tools/sched_ext/scx_simple.bpf.c
+index ab2a85316de3..e6de99dba7db 100644
+--- a/tools/sched_ext/scx_simple.bpf.c
++++ b/tools/sched_ext/scx_simple.bpf.c
+@@ -121,14 +121,12 @@ void BPF_STRUCT_OPS(simple_stopping, struct task_struct *p, bool runnable)
+ 	 * too much, determine the execution time by taking explicit timestamps
+ 	 * instead of depending on @p->scx.slice.
+ 	 */
+-	u64 delta = scale_by_task_weight_inverse(p, SCX_SLICE_DFL - p->scx.slice);
+-
+-	scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime + delta);
++	p->scx.dsq_vtime += (SCX_SLICE_DFL - p->scx.slice) * 100 / p->scx.weight;
+ }
+ 
+ void BPF_STRUCT_OPS(simple_enable, struct task_struct *p)
+ {
+-	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	p->scx.dsq_vtime = vtime_now;
+ }
+ 
+ s32 BPF_STRUCT_OPS_SLEEPABLE(simple_init)
+diff --git a/tools/testing/selftests/sched_ext/select_cpu_vtime.bpf.c b/tools/testing/selftests/sched_ext/select_cpu_vtime.bpf.c
+index aad8de51723e..bfcb96cd4954 100644
+--- a/tools/testing/selftests/sched_ext/select_cpu_vtime.bpf.c
++++ b/tools/testing/selftests/sched_ext/select_cpu_vtime.bpf.c
+@@ -66,14 +66,12 @@ void BPF_STRUCT_OPS(select_cpu_vtime_running, struct task_struct *p)
+ void BPF_STRUCT_OPS(select_cpu_vtime_stopping, struct task_struct *p,
+ 		    bool runnable)
+ {
+-	u64 delta = scale_by_task_weight_inverse(p, SCX_SLICE_DFL - p->scx.slice);
+-
+-	scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime + delta);
++	p->scx.dsq_vtime += (SCX_SLICE_DFL - p->scx.slice) * 100 / p->scx.weight;
+ }
+ 
+ void BPF_STRUCT_OPS(select_cpu_vtime_enable, struct task_struct *p)
+ {
+-	scx_bpf_task_set_dsq_vtime(p, vtime_now);
++	p->scx.dsq_vtime = vtime_now;
+ }
+ 
+ s32 BPF_STRUCT_OPS_SLEEPABLE(select_cpu_vtime_init)
+-- 
+2.56.0
+

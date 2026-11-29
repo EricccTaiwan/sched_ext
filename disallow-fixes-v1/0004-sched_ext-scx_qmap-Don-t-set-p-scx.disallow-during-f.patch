@@ -1,0 +1,44 @@
+From 45d2efd0b14219b812c33b961be8dccf3c9d1926 Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sat, 21 Nov 2026 09:03:59 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 4/4] sched_ext: scx_qmap: Don't set
+ p->scx.disallow during fork
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Kuba Piecuch <jpiecuch@google.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+"scx_qmap -d PID" sets p->scx.disallow for every task in PID's thread
+group, including ones being forked. Setting the flag during fork fails
+the scheduler, so qmap exits as soon as PID creates a thread:
+
+  ops.init_task() set task->scx.disallow for python3[125] during fork
+
+Only set the flag outside fork.
+
+Fixes: 0454a604b98a ("sched_ext: Update p->scx.disallow warning in scx_init_task()")
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+ tools/sched_ext/scx_qmap.bpf.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tools/sched_ext/scx_qmap.bpf.c b/tools/sched_ext/scx_qmap.bpf.c
+index 63e3c9080e77..9345ce5b3bff 100644
+--- a/tools/sched_ext/scx_qmap.bpf.c
++++ b/tools/sched_ext/scx_qmap.bpf.c
+@@ -1013,7 +1013,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(qmap_init_task, struct task_struct *p,
+ 	    !bpf_strncmp(p->comm, 6, "qmfail"))
+ 		return -ENOMEM;
+ 
+-	if (p->tgid == disallow_tgid)
++	/* setting disallow during fork fails the scheduler */
++	if (p->tgid == disallow_tgid && !args->fork)
+ 		p->scx.disallow = true;
+ 
+ 	/* pop a slab entry off the free list */
+-- 
+2.56.0
+

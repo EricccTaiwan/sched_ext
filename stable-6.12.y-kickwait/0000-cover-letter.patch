@@ -1,0 +1,54 @@
+From 5c71e65322c0f6c5a3ddee1aab9c74530ee1dad8 Mon Sep 17 00:00:00 2001
+Message-ID: <cover.1793206054.git.yphbchou0911@gmail.com>
+In-Reply-To: <2026040703-banking-alienate-2234@gregkh>
+References: <2026040703-banking-alienate-2234@gregkh>
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Thu, 29 Oct 2026 00:47:34 +0800
+Subject: [PATCH 6.12.y 0/3] sched_ext: Fix SCX_KICK_WAIT deadlock
+To: stable@vger.kernel.org
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+    Tejun Heo <tj@kernel.org>,
+    Christian Loehle <christian.loehle@arm.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    sched-ext@lists.linux.dev
+
+This is the 6.12 backport of 415cb193bb97 ("sched_ext: Fix SCX_KICK_WAIT
+deadlock by deferring wait to balance callback"), which failed to apply
+(2026040703-banking-alienate-2234@gregkh).
+
+6.12 still advances pnt_seq only in switch_class(), so 415cb193bb97 needs
+the two SCX_KICK_WAIT changes it was built on. 6.18.y already has both,
+from Christian's backports:
+
+  1. a9c1fbbd6dad ("sched_ext: Don't kick CPUs running higher classes")
+     applies cleanly.
+  2. a379fa1e2cae ("sched_ext: Fix SCX_KICK_WAIT to work reliably") is
+     adapted the same way as the 6.18 backport, minus scx_root.
+  3. 415cb193bb97 itself. The wait is queued at the end of
+     balance_scx(), as in the 6.18 backport. 6.12 also lacks
+     IRQ_WORK_INIT_HARD for kick_cpus_irq_work and still supports !SMP,
+     so the rq lock is taken with irqsave in kick_cpus_irq_workfn() and
+     the balance callback is under CONFIG_SMP. The notes in each patch
+     have the details.
+
+Tested on 6.12.114 in a 4-CPU VM (KASAN, lockdep, SCHED_CORE) with the
+upstream cyclic_kick_wait selftest (090d34f0f028, switched to
+scx_bpf_dispatch() for 6.12 and not part of this series). Without the
+series the first run deadlocks: CPU 1 spins in kick_cpus_irq_workfn()
+from the irq_work interrupt and RCU stalls repeat. With it, 10/10 runs
+pass, the sched_ext selftests pass (22 passed, 0 failed) and dmesg is
+clean. A !SMP PREEMPT_RT config also builds.
+
+Tejun Heo (3):
+  sched_ext: Don't kick CPUs running higher classes
+  sched_ext: Fix SCX_KICK_WAIT to work reliably
+  sched_ext: Fix SCX_KICK_WAIT deadlock by deferring wait to balance
+    callback
+
+ kernel/sched/ext.c   | 128 +++++++++++++++++++++++++++++++------------
+ kernel/sched/sched.h |   3 +
+ 2 files changed, 97 insertions(+), 34 deletions(-)
+
+-- 
+2.56.0
+

@@ -1,0 +1,87 @@
+From 5352961f738583da0d77c0da986306a79226da56 Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Wed, 18 Nov 2026 21:19:32 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes] sched_ext: Enforce p->scx.disallow
+ while the scheduler is loading
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Kuba Piecuch <jpiecuch@google.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+ops.init_task() can set p->scx.disallow during the root enable path to
+keep @p out of SCX. __scx_init_task() reverts a SCHED_EXT policy right
+away, and scx_check_setscheduler() is supposed to reject later switches
+to SCHED_EXT. However, scx_check_setscheduler() only does so once
+scx_enabled(), which turns on after every task has been initialized.
+Until then, sched_setscheduler() can set SCHED_EXT on a disallowed task,
+and the switching loop that follows moves it into SCX.
+
+With a busy loop disallowed by "scx_qmap -p -d PID" and another thread
+calling sched_setattr(PID, SCHED_EXT) in a loop while the scheduler
+loads, the task ended up with SCHED_EXT policy and running on SCX in 20
+out of 20 runs.
+
+Check disallow whenever the enable state isn't SCX_DISABLED instead of
+waiting for scx_enabled(). The state check keeps a flag left over from
+an unloaded scheduler from rejecting the policy, and the root disable
+path now clears the flag after ops.exit_task().
+
+Fixes: 7bb6f0810ecf ("sched_ext: Allow BPF schedulers to disallow specific tasks from joining SCHED_EXT")
+Cc: stable@vger.kernel.org # v6.12+
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+Reproducer, run as root with the path to scx_qmap as the argument:
+
+#!/bin/bash
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+while :; do :; done & P=$!
+python3 -c 'import os, sys
+while True:
+    try: os.sched_setscheduler(int(sys.argv[1]), 7, os.sched_param(0))
+    except PermissionError: pass' $P &
+"$1" -p -d $P > /dev/null &
+for i in $(seq 100); do grep -q ^enabled /sys/kernel/sched_ext/state && break; sleep 0.1; done
+grep -q ^enabled /sys/kernel/sched_ext/state || { echo "scx_qmap didn't load"; exit 1; }
+grep ^policy /proc/$P/sched  # 7 is SCHED_EXT: the disallow was bypassed
+
+On for-7.4-fixes 2f7928516314 in a 4-vCPU VM, P ended up with policy 7
+in 20/20 runs without this patch and stayed at 0 in 20/20 runs with it.
+
+ kernel/sched/ext/ext.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index a4a93ed97f7b..9e523289b9dc 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -5150,8 +5150,13 @@ int scx_check_setscheduler(struct task_struct *p, int policy)
+ {
+ 	lockdep_assert_rq_held(task_rq(p));
+ 
+-	/* If disallow, reject transitioning into SCX. */
+-	if (scx_enabled() && READ_ONCE(p->scx.disallow) &&
++	/*
++	 * If disallow, reject transitioning into SCX. ops.init_task() sets
++	 * disallow while the scheduler is still loading, so don't wait for
++	 * scx_enabled(). A flag left over from an unloaded scheduler doesn't
++	 * count.
++	 */
++	if (scx_enable_state() != SCX_DISABLED && READ_ONCE(p->scx.disallow) &&
+ 	    p->policy != policy && policy == SCHED_EXT)
+ 		return -EACCES;
+ 
+@@ -7669,6 +7674,8 @@ static void scx_root_disable(struct scx_sched *sch)
+ 		}
+ 
+ 		scx_disable_and_exit_task(scx_task_sched(p), p);
++		/* see scx_check_setscheduler() */
++		WRITE_ONCE(p->scx.disallow, false);
+ 	}
+ 	scx_task_iter_stop(&sti);
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,36 @@
+From f88c61e4915e52b8310655d56ba011271a422805 Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sun, 22 Nov 2026 04:58:35 +0800
+Subject: [PATCH 6.12.y 0/2] sched_ext: Fix enqueue_task_scx() truncation of upper enqueue flags
+To: stable@vger.kernel.org
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+    Sasha Levin <sashal@kernel.org>,
+    Tejun Heo <tj@kernel.org>,
+    Andrea Righi <arighi@nvidia.com>,
+    sched-ext@lists.linux.dev
+
+This backports 57ccf5ccdc56 ("sched_ext: Fix enqueue_task_scx()
+truncation of upper enqueue flags") to 6.12, together with its follow-up
+fix df5cdc2c832c ("sched_ext: Derive SCX_RQ_IN_WAKEUP from the core
+enqueue flags"). Both are already in 6.18.y. 57ccf5ccdc56 is tagged for
+v6.12+ but never made it into 6.12.y.
+
+  1. 57ccf5ccdc56. The conflict is context only: 6.12 lacks the
+     scx_root line next to the change, so it is dropped.
+  2. df5cdc2c832c, needed so that patch 1 doesn't make
+     move_remote_task_to_local_dsq() set SCX_RQ_IN_WAKEUP. The stashed
+     flags are rq->scx.extra_enq_flags in 6.12.
+
+Tested on 6.12.118 in an x86_64 VM: the kernel builds without warnings,
+the sched_ext selftests pass (67 passed, 0 failed) and dmesg is clean.
+
+Tejun Heo (2):
+  sched_ext: Fix enqueue_task_scx() truncation of upper enqueue flags
+  sched_ext: Derive SCX_RQ_IN_WAKEUP from the core enqueue flags
+
+ kernel/sched/ext.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+-- 
+2.56.0
+

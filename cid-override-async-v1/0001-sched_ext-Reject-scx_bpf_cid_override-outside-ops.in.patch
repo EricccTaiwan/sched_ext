@@ -1,0 +1,146 @@
+From cec03563852cc7b2e0f70936f5d506a24bb168ae Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Wed, 25 Nov 2026 08:15:13 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes] sched_ext: Reject
+ scx_bpf_cid_override() outside ops.init_cids()
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+scx_bpf_cid_override() rewrites the cid tables in place. It relies on
+being called from ops.init_cids(), where the enabling task holds
+scx_enable_mutex and the tables are not published yet. The only thing
+enforcing that is scx_kfunc_context_filter() at load time, which goes
+by the op the program is attached to. An async callback is part of the
+same program, so a bpf_wq callback that ops.init_cids() sets up passes
+the filter too. bpf_wq callbacks are sleepable, as the kfunc requires,
+but they run later from a kworker, after ops.init_cids() has returned
+and usually after the tables have been published.
+
+The callback then rewrites the published mapping under readers that
+expect it to stay fixed while the scheduler is loaded. A new nr_shards
+does not reach scx_nr_cid_shards or the pshards built from it, so with
+more shards cid_pshard() can index past the end of sch->pshard[].
+
+With scx_qmap -C shuffle changed to make the call from a bpf_wq
+callback, cpu_to_cid of CPUs 0-3 goes from 0 1 2 3 to 3 2 1 0 under
+the running scheduler and lockdep complains:
+
+  WARNING: kernel/sched/ext/cid.c:545 at scx_bpf_cid_override+0x2de/0x730, CPU#2: kworker/2:1/52
+  Workqueue: events bpf_wq_work
+  Call Trace:
+   bpf_prog_6fc6b0552774c4c1_cid_wq_cb+0xb8/0x199
+   bpf_wq_work+0x10c/0x230
+   process_one_work+0x27f/0x6f0
+
+The scheduler is aborted a second later with "SCX_DSQ_LOCAL[_ON] target
+CPU 2 not allowed for kworker/1:2[118]".
+
+Record the enabling task in the tables when scx_cid_init() allocates
+them and clear it when they are published. Only ops.init_cids() can
+call the kfunc from that task before the tables are published, so fail
+the override for any other caller.
+
+Fixes: df7b5ae038d6 ("sched_ext: Add scx_bpf_cid_override() kfunc")
+Cc: stable@vger.kernel.org # v7.2+
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+The reproducer is scx_qmap with the scx_bpf_cid_override() call in
+qmap_init_cids() moved into a bpf_wq callback. The callback requeues
+itself until the loader sets wq_go about a second after attach:
+
+  static int cid_wq_cb(void *map, int *key, void *value)
+  {
+          struct cid_wq *w = value;
+
+          if (!wq_go) {
+                  bpf_wq_start(&w->wq, 0);
+                  return 0;
+          }
+          scx_bpf_cid_override(qa.cid_override_cpu_to_cid, scx_bpf_nr_cpu_ids(),
+                               qa.cid_override_shard_start, cid_override_nr_shards);
+          return 0;
+  }
+
+  s32 BPF_STRUCT_OPS_SLEEPABLE(qmap_init_cids)
+  {
+          ...
+          bpf_wq_init(&w->wq, &cid_wq_map, 0);
+          bpf_wq_set_callback(&w->wq, cid_wq_cb, 0);
+          bpf_wq_start(&w->wq, 0);
+          return 0;
+  }
+
+On for-next c26f480ed986 in a 4-vCPU lockdep VM, -C shuffle through
+the callback hits the splat above, and scx_bpf_cpu_to_cid() read from
+BPF returns the new mapping while the scheduler keeps running. With
+this patch, the scheduler is aborted with "scx_bpf_cid_override: called
+outside ops.init_cids()" and the mapping stays as published. qmap's own
+-C shuffle, bad-dup, bad-range and bad-mono, which call the kfunc from
+ops.init_cids(), behave the same as before.
+
+ kernel/sched/ext/cid.c | 16 +++++++++++++++-
+ kernel/sched/ext/cid.h |  1 +
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sched/ext/cid.c b/kernel/sched/ext/cid.c
+index 0cc397055f57..f959e6f11d5a 100644
+--- a/kernel/sched/ext/cid.c
++++ b/kernel/sched/ext/cid.c
+@@ -136,6 +136,8 @@ void scx_cid_publish_tables(void)
+ 
+ 	lockdep_assert_held(&scx_enable_mutex);
+ 
++	/* no more scx_bpf_cid_override() */
++	WRITE_ONCE(tbls->owner, NULL);
+ 	scx_nr_cid_shards = tbls->nr_shards;
+ 	rcu_assign_pointer(scx_cid_to_cpu_tbl, tbls->cid_to_cpu);
+ 	rcu_assign_pointer(scx_cpu_to_cid_tbl, tbls->cpu_to_cid);
+@@ -216,6 +218,7 @@ s32 scx_cid_init(struct scx_sched *sch)
+ 	if (!tbls)
+ 		return -ENOMEM;
+ 
++	tbls->owner = current;
+ 	scx_cid_tables = tbls;
+ 
+ 	for (si = 0; si < num_possible_cpus(); si++)
+@@ -541,9 +544,20 @@ __bpf_kfunc void scx_bpf_cid_override(const s32 *cpu_to_cid__arena, u32 cpu_to_c
+ 	if (unlikely(!sch))
+ 		return;
+ 
++	/*
++	 * The verifier also allows the async callbacks, e.g. bpf_wq, that
++	 * ops.init_cids() sets up, but those run later from another task,
++	 * possibly after the tables have been published. Only the enabling task
++	 * may override, and only until the tables are published.
++	 */
++	tbls = READ_ONCE(scx_cid_tables);
++	if (unlikely(!tbls || READ_ONCE(tbls->owner) != current)) {
++		scx_error(sch, "scx_bpf_cid_override: called outside ops.init_cids()");
++		return;
++	}
++
+ 	/* called from ops.init_cids(), so the tables exist and are unpublished */
+ 	lockdep_assert_held(&scx_enable_mutex);
+-	tbls = scx_cid_tables;
+ 
+ 	if (cpu_to_cid_cnt != nr_cpu_ids) {
+ 		scx_error(sch, "scx_bpf_cid_override: cpu_to_cid expected %u entries, got %u",
+diff --git a/kernel/sched/ext/cid.h b/kernel/sched/ext/cid.h
+index 709afbfb97c6..339b7f15cddf 100644
+--- a/kernel/sched/ext/cid.h
++++ b/kernel/sched/ext/cid.h
+@@ -57,6 +57,7 @@ struct scx_cid_tables {
+ 	s32			*shard_node;	/* [num_possible_cpus()] */
+ 	struct scx_cid_shard	*shard_ranges;	/* [num_possible_cpus()] */
+ 	struct scx_cid_topo	*topo;		/* [num_possible_cpus()] */
++	struct task_struct	*owner;		/* builds the set until published */
+ 	struct rcu_head		rcu;
+ };
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,73 @@
+From 3ed992baa5536dc5853eb654d88a462cb555976c Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sat, 21 Nov 2026 09:09:01 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 2/2] sched_ext: scx_qmap: Retry
+ attaching a restarting sub-scheduler
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+A sub-scheduler restarts along with its parent, e.g. on CPU hotplug. As
+the loaders restart independently, the sub-scheduler can try to attach
+before root is back and fail with -ENODEV. Retry for up to ten seconds
+in that case.
+
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+ tools/sched_ext/scx_qmap.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/tools/sched_ext/scx_qmap.c b/tools/sched_ext/scx_qmap.c
+index 17cf584a2a3d..ae5d2f9bc4cf 100644
+--- a/tools/sched_ext/scx_qmap.c
++++ b/tools/sched_ext/scx_qmap.c
+@@ -278,6 +278,7 @@ int main(int argc, char **argv)
+ 	u32 inject_mode = 0;
+ 	u64 own_cgid = 0;
+ 	s32 cid_override_shard_sz = 4;
++	bool restarted = false;
+ 
+ 	libbpf_set_print(libbpf_print_fn);
+ 	signal(SIGINT, sigint_handler);
+@@ -481,7 +482,23 @@ int main(int argc, char **argv)
+ 		}
+ 	}
+ 
+-	link = SCX_OPS_ATTACH(skel, qmap_ops, scx_qmap);
++	if (sub_cg_path && restarted) {
++		/*
++		 * A sub-scheduler restarts along with its parent, e.g. on CPU
++		 * hotplug. Retry while root isn't back yet.
++		 */
++		bpf_map__set_autoattach(skel->maps.qmap_ops, false);
++		SCX_BUG_ON(scx_qmap__attach(skel), "Failed to attach skel");
++		for (i = 0; i < 100; i++) {
++			link = bpf_map__attach_struct_ops(skel->maps.qmap_ops);
++			if (link || errno != ENODEV)
++				break;
++			usleep(100 * 1000);
++		}
++		SCX_BUG_ON(!link, "Failed to attach struct_ops");
++	} else {
++		link = SCX_OPS_ATTACH(skel, qmap_ops, scx_qmap);
++	}
+ 
+ 	qa->test_error_cnt = test_error_cnt;
+ 	qa->inject_mode = inject_mode;
+@@ -533,7 +550,9 @@ int main(int argc, char **argv)
+ 	ecode = UEI_REPORT(skel, uei);
+ 	scx_qmap__destroy(skel);
+ 
+-	if (!exit_req && UEI_ECODE_RESTART(ecode))
++	if (!exit_req && UEI_ECODE_RESTART(ecode)) {
++		restarted = true;
+ 		goto restart;
++	}
+ 	return 0;
+ }
+-- 
+2.56.0
+

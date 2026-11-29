@@ -1,0 +1,104 @@
+From f1da6d6fb006f1604ec59ee3cdfe7dba88aa926f Mon Sep 17 00:00:00 2001
+From: Cheng-Yang Chou <yphbchou0911@gmail.com>
+Date: Sat, 21 Nov 2026 09:00:42 +0800
+Subject: [PATCH sched_ext/for-7.4-fixes 2/4] sched_ext: Don't fail root for
+ re-homed disallowed non-SCHED_EXT tasks
+To: Tejun Heo <tj@kernel.org>
+Cc: David Vernet <void@manifault.com>,
+    Andrea Righi <arighi@nvidia.com>,
+    Changwoo Min <changwoo@igalia.com>,
+    Kuba Piecuch <jpiecuch@google.com>,
+    sched-ext@lists.linux.dev,
+    linux-kernel@vger.kernel.org
+
+When a task returns to root from a sub-sched, either by moving out of
+the sub-sched's cgroup or by the sub-sched being disabled, root's
+ops.init_task() runs again. ops.init_task() can't tell this apart from
+the load path, so a root scheduler that sets p->scx.disallow on a task
+in the load path sets it again here, and the "outside the enable path"
+check fails root. This is easy to hit with "scx_qmap -d PID" as root
+and a qmap sub-sched: move PID into the sub-sched's cgroup and back.
+
+The check is there because nothing reads a reverted policy outside the
+load path, so a %SCHED_EXT task would stay on SCX with a rewritten
+policy. That only applies to tasks that are already %SCHED_EXT. For
+other tasks there is nothing to revert, and the flag still rejects a
+later switch to %SCHED_EXT. Fail the scheduler only for %SCHED_EXT
+tasks, checking the policy under the task's rq lock.
+
+Fixes: 477869bfafea ("sched_ext: Reject setting disallow from init_task outside the enable path")
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+ include/linux/sched/ext.h | 12 ++++++------
+ kernel/sched/ext/ext.c    | 23 +++++++++++++----------
+ 2 files changed, 19 insertions(+), 16 deletions(-)
+
+diff --git a/include/linux/sched/ext.h b/include/linux/sched/ext.h
+index f3564581c317..bc52cb22a3ae 100644
+--- a/include/linux/sched/ext.h
++++ b/include/linux/sched/ext.h
+@@ -289,12 +289,12 @@ struct sched_ext_entity {
+ 	 * If set, reject future sched_setscheduler(2) calls updating the policy
+ 	 * to %SCHED_EXT with -%EACCES.
+ 	 *
+-	 * Can be set from ops.init_task() while the BPF scheduler is being
+-	 * loaded. If set and the task's policy is already %SCHED_EXT, the
+-	 * task's policy is rejected and forcefully reverted to %SCHED_NORMAL.
+-	 * The number of such events are reported through
+-	 * /sys/kernel/sched_ext/nr_rejected. Setting this flag from any other
+-	 * ops.init_task() invocation, such as during fork, fails the scheduler.
++	 * Can be set from ops.init_task() except during fork. If set while the
++	 * BPF scheduler is being loaded and the task's policy is already
++	 * %SCHED_EXT, the task's policy is rejected and forcefully reverted to
++	 * %SCHED_NORMAL. The number of such events are reported through
++	 * /sys/kernel/sched_ext/nr_rejected. Setting this flag during fork, or
++	 * for a %SCHED_EXT task outside the load path, fails the scheduler.
+ 	 */
+ 	bool			disallow;	/* reject switching into SCX */
+ 
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index 9e523289b9dc..54b5e512e53d 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -4666,9 +4666,6 @@ int __scx_init_task(struct scx_sched *sch, struct task_struct *p,
+ 		} else if (unlikely(fork)) {
+ 			scx_error(sch, "ops.init_task() set task->scx.disallow for %s[%d] during fork",
+ 				  p->comm, p->pid);
+-		} else if (unlikely(scx_enable_state() != SCX_ENABLING)) {
+-			scx_error(sch, "ops.init_task() set task->scx.disallow for %s[%d] outside the enable path",
+-				  p->comm, p->pid);
+ 		} else {
+ 			struct rq *rq;
+ 			struct rq_flags rf;
+@@ -4676,15 +4673,21 @@ int __scx_init_task(struct scx_sched *sch, struct task_struct *p,
+ 			rq = task_rq_lock(p, &rf);
+ 
+ 			/*
+-			 * We're in the load path and @p->policy will be applied
+-			 * right after. Reverting @p->policy here and rejecting
+-			 * %SCHED_EXT transitions from scx_check_setscheduler()
+-			 * guarantees that if ops.init_task() sets @p->disallow,
+-			 * @p can never be in SCX.
++			 * @p->scx.disallow rejects future %SCHED_EXT
++			 * transitions in scx_check_setscheduler(). If @p is
++			 * already %SCHED_EXT, revert @p->policy in the load
++			 * path, which applies it right after. Elsewhere, such
++			 * as when @p is re-homed from a sub-sched, nothing
++			 * reads the policy and @p would stay on SCX.
+ 			 */
+ 			if (p->policy == SCHED_EXT) {
+-				p->policy = SCHED_NORMAL;
+-				atomic_long_inc(&scx_nr_rejected);
++				if (scx_enable_state() == SCX_ENABLING) {
++					p->policy = SCHED_NORMAL;
++					atomic_long_inc(&scx_nr_rejected);
++				} else {
++					scx_error(sch, "ops.init_task() set task->scx.disallow for SCHED_EXT %s[%d] outside the enable path",
++						  p->comm, p->pid);
++				}
+ 			}
+ 
+ 			task_rq_unlock(rq, p, &rf);
+-- 
+2.56.0
+

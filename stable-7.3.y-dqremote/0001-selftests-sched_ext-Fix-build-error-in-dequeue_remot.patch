@@ -1,0 +1,59 @@
+From f24e3b637dbdc577a1b99906d0b03540955268fc Mon Sep 17 00:00:00 2001
+From: Samuele Mariotti <smariotti@disroot.org>
+Date: Mon, 12 Oct 2026 13:59:28 +0200
+Subject: [PATCH 7.3.y] selftests/sched_ext: Fix build error in dequeue_remote
+ selftest
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+To: stable@vger.kernel.org
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>,
+    Sasha Levin <sashal@kernel.org>,
+    Samuele Mariotti <smariotti@disroot.org>,
+    Kuba Piecuch <jpiecuch@google.com>,
+    Tejun Heo <tj@kernel.org>,
+    sched-ext@lists.linux.dev
+
+commit d1350c523f481769182604d758ecfcdf3597b402 upstream.
+
+Building the dequeue_remote selftest with newer compilers (e.g., gcc 16)
+triggers the following error:
+
+dequeue_remote.c:39:32: error: variable ‘sum’ set but not used
+
+The 'volatile' qualifier prevents the writes from being optimized away,
+but does not silence the warning, since 'sum' is indeed only written and
+never read.
+
+Consume 'sum' via an empty asm() with a register input constraint, as
+already done for the dequeue selftest in commit 3788e3251653
+("selftests/sched_ext: Fix build error in dequeue selftest"). This forces
+the compiler to keep the accumulated value (preserving the CPU stress loop)
+and avoids the build error.
+
+Signed-off-by: Samuele Mariotti <smariotti@disroot.org>
+Reviewed-by: Kuba Piecuch <jpiecuch@google.com>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
+---
+7.3's sched_ext selftests don't build with gcc 16 without this. With it,
+they build with gcc 16.2.1 on 7.3.4 and dequeue_remote passes.
+
+ tools/testing/selftests/sched_ext/dequeue_remote.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/tools/testing/selftests/sched_ext/dequeue_remote.c b/tools/testing/selftests/sched_ext/dequeue_remote.c
+index f2c1901030de..af344581d5f1 100644
+--- a/tools/testing/selftests/sched_ext/dequeue_remote.c
++++ b/tools/testing/selftests/sched_ext/dequeue_remote.c
+@@ -43,6 +43,7 @@ static void worker_fn(int id)
+ 
+ 		for (j = 0; j < 20000 + id * 1000; j++)
+ 			sum += j;
++		asm volatile("" : : "r"(sum));
+ 		if (id & 1)
+ 			usleep(100);
+ 		else
+-- 
+2.56.0
+
