@@ -1,6 +1,6 @@
-From 698148e95d70fad2b10ddc5ee449e0e568ed4a48 Mon Sep 17 00:00:00 2001
+From 68572ac77ddb5fbe2c125c624ec7a94b93fe0291 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
-Date: Fri, 23 Oct 2026 15:29:46 +0000
+Date: Fri, 27 Nov 2026 08:07:10 +0800
 Subject: [PATCH sched_ext/for-7.4-fixes 0/2] sched_ext: Fix two cid bugs that can crash the kernel or block loading
 To: Tejun Heo <tj@kernel.org>
 Cc: David Vernet <void@manifault.com>,
@@ -11,7 +11,7 @@ Cc: David Vernet <void@manifault.com>,
     sched-ext@lists.linux.dev,
     linux-kernel@vger.kernel.org
 
-Two independent fixes for cid code that is already in mainline (v7.2).
+Two independent fixes for cid code that has been in mainline since v7.2.
 Neither depends on the other.
 
   1: The kernel keeps three cmasks in the BPF scheduler's arena (the
@@ -28,19 +28,22 @@ Neither depends on the other.
      only when cacheinfo is populated and contains the CPU, and fall
      back to the node mask otherwise.
 
-Tested with vng on for-7.4-fixes. Without the patches, a BPF scheduler
-that frees the set_cpumask scratch pages or the online cmask pages
-panics the kernel from scx_call_op_set_cpumask() and handle_hotplug()
-respectively, and forcing a cacheinfo failure on CPU 0 makes
-scx_root_enable() fail with -22. With the patches, the first two only
-abort the scheduler and the next one loads normally, and the third loads
-using the node mask. The full selftests pass (enq_blocked and nohz_tick
+Tested with vng on for-7.4-fixes (fcbff7b56a88). Without the patches, a
+BPF scheduler that frees the set_cmask scratch pages or the online cmask
+pages oopses the kernel under scx_call_op_set_cpumask() and in
+handle_hotplug() respectively, and forcing a cacheinfo failure on CPU 0
+makes scx_root_enable() fail with -22. With the patches, the first two
+only abort the scheduler and the next one loads normally, and the third
+loads using the node mask. The full selftests pass (39 passed, nohz_tick
 skipped), and scx_qmap with a sub-scheduler, affinity changes and CPU
 hotplug runs without a BUG or WARN. The failure path in the
 sub-scheduler caps update was checked by reading only.
 
 The cacheinfo failure does not happen on x86 by itself; it was injected.
-The realistic case is a DT or ACPI cacheinfo failure on arm64 or riscv.
+From reading drivers/base/cacheinfo.c, it can happen on riscv when the
+DT describes a cache level without a cache size or cache-unified
+property. arm64 falls back to the arch cache info when the DT or ACPI
+description can't be used. I haven't reproduced it on riscv.
 
 checkpatch --strict is clean on both patches.
 
@@ -48,15 +51,15 @@ Cheng-Yang Chou (2):
   sched_ext: Don't oops when BPF frees the arena pages of kernel cmasks
   sched_ext: Fall back to the node mask when a CPU's LLC map is empty
 
- kernel/sched/ext/cid.c      | 143 +++++++++++++++++++++++++++++++-----
+ kernel/sched/ext/cid.c      | 147 +++++++++++++++++++++++++++++++-----
  kernel/sched/ext/cid.h      |  11 ++-
- kernel/sched/ext/ext.c      |  29 +++++---
- kernel/sched/ext/internal.h |   4 +-
- kernel/sched/ext/sub.c      |  16 ++--
- 5 files changed, 159 insertions(+), 44 deletions(-)
+ kernel/sched/ext/ext.c      |  29 ++++---
+ kernel/sched/ext/internal.h |  11 +--
+ kernel/sched/ext/sub.c      |  17 ++---
+ 5 files changed, 166 insertions(+), 49 deletions(-)
 
 
-base-commit: 651694bc47a15b99e756ebb27f4e6be6d59bf397
+base-commit: d43078a237230fd8fb6bf082ff285c93d0ccd763
 -- 
 2.56.0
 

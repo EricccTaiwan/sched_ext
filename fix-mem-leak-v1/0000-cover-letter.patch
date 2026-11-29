@@ -1,6 +1,6 @@
-From 8eea104a5ab9857a746014e19812479f5212eff9 Mon Sep 17 00:00:00 2001
+From 6efe9cb830094ec05eaf386323f66c36635ba329 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
-Date: Sat, 24 Oct 2026 22:23:38 +0800
+Date: Sat, 24 Oct 2026 22:37:03 +0800
 Subject: [PATCH sched_ext/for-7.5 0/7] selftests/sched_ext: Fix scheduler leaks on early return
 To: Tejun Heo <tj@kernel.org>
 Cc: David Vernet <void@manifault.com>,
@@ -73,7 +73,7 @@ Cheng-Yang Chou (7):
  .../sched_ext/enq_last_no_enq_fails.c         |  37 +---
  .../selftests/sched_ext/enq_select_cpu.c      |  35 +---
  tools/testing/selftests/sched_ext/exit.c      |  87 ++++++---
- tools/testing/selftests/sched_ext/hotplug.c   |  69 ++++---
+ tools/testing/selftests/sched_ext/hotplug.c   |  64 ++++---
  .../selftests/sched_ext/init_enable_count.c   | 174 +++++++++++++-----
  tools/testing/selftests/sched_ext/maximal.c   |  39 ++--
  tools/testing/selftests/sched_ext/numa.c      |  33 ++--
@@ -87,10 +87,10 @@ Cheng-Yang Chou (7):
  .../sched_ext/select_cpu_dispatch_bad_dsq.c   |  30 +--
  .../sched_ext/select_cpu_dispatch_dbl_dsp.c   |  30 +--
  .../selftests/sched_ext/select_cpu_vtime.c    |  33 +---
- 22 files changed, 530 insertions(+), 515 deletions(-)
+ 22 files changed, 525 insertions(+), 515 deletions(-)
 
 
-base-commit: dd3b1d9be27c82e136db727ddd5d67e46ef86428
+base-commit: 95a4df9944cd5d57a92662269114ba99cb972394
 -- 
 2.56.0
 

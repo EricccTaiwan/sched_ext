@@ -1,6 +1,6 @@
-From e9385562f81626db0686c0c34be15b27b45d4d69 Mon Sep 17 00:00:00 2001
+From 432b27cf6b24bb156bdd5b1aba8cef7989cfbd24 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
-Date: Sat, 24 Oct 2026 22:23:39 +0800
+Date: Fri, 27 Nov 2026 08:08:10 +0800
 Subject: [PATCH sched_ext/for-7.5 0/2] selftests/sched_ext: Catch schedulers that fail to enable
 To: Tejun Heo <tj@kernel.org>
 Cc: David Vernet <void@manifault.com>,
@@ -20,8 +20,10 @@ scx_root_enable() fails with -22 for every scheduler, yet minimal and
 select_cpu_dfl report ok. select_cpu_dispatch and total_bw only check
 results that a scheduler which never ran also produces.
 
-  1: add SCX_ASSERT_ENABLED(), which checks /sys/kernel/sched_ext/state,
-     and share the state read with the runner's leftover-scheduler check
+  1: add SCX_ASSERT_ENABLED() and SCX_CHECK_ENABLED(), which check
+     /sys/kernel/sched_ext/state, the latter without returning so that a
+     test can clean up first, and share the state read with the runner's
+     leftover-scheduler check
   2: use it in those four tests
 
 This series is on top of "selftests/sched_ext: Fix scheduler leaks on
@@ -33,7 +35,8 @@ enq_blocked and nohz_tick skipped as they need CONFIG_SCHED_PROXY_EXEC
 and nohz_full=. With cache detection forced to fail for CPU 0, the four
 tests now fail with "Scheduler is not enabled (state: disabled)".
 
-checkpatch --strict is clean on both patches.
+checkpatch --strict only warns about the return in SCX_ASSERT_ENABLED(),
+which follows the existing SCX_FAIL() style of these macros.
 
 Cheng-Yang Chou (2):
   selftests/sched_ext: Add SCX_ASSERT_ENABLED() to catch failed enables
@@ -42,19 +45,19 @@ Cheng-Yang Chou (2):
 
  tools/testing/selftests/sched_ext/minimal.c   | 33 +++----------------
  tools/testing/selftests/sched_ext/runner.c    | 13 ++------
- tools/testing/selftests/sched_ext/scx_test.h  | 20 +++++++++++
+ tools/testing/selftests/sched_ext/scx_test.h  | 29 ++++++++++++++++
  .../selftests/sched_ext/select_cpu_dfl.c      |  3 ++
  .../selftests/sched_ext/select_cpu_dispatch.c |  3 ++
- tools/testing/selftests/sched_ext/total_bw.c  | 21 ++++++++++++
+ tools/testing/selftests/sched_ext/total_bw.c  | 10 ++++++
  tools/testing/selftests/sched_ext/util.c      |  9 +++++
  tools/testing/selftests/sched_ext/util.h      |  2 ++
- 8 files changed, 65 insertions(+), 39 deletions(-)
+ 8 files changed, 63 insertions(+), 39 deletions(-)
 
 
-base-commit: dd3b1d9be27c82e136db727ddd5d67e46ef86428
+base-commit: 95a4df9944cd5d57a92662269114ba99cb972394
 prerequisite-patch-id: 96f96bd0bad2b3839ce54b6a811b16d7cbd015e0
 prerequisite-patch-id: a68592aa486f1f611fcb9c2fd536815f1d9c22b9
-prerequisite-patch-id: 9cfcfaa70c635ea287a6f4abb14c03974384f02b
+prerequisite-patch-id: a2633e731bb64891b9e80bc51a3ab20a3ea1f543
 prerequisite-patch-id: acc8541f28b2d5dfe656b2ce627eb233d46ed9b4
 prerequisite-patch-id: e17bf7e5b3bafe718f0f2ecf4929d0611b761f1d
 prerequisite-patch-id: 9ff98d5d15dcebf043a79f9195c4bc44dd8c8898

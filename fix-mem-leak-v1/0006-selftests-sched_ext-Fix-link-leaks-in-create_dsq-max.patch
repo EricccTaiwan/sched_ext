@@ -1,4 +1,4 @@
-From c57874850f1a83e905acdb4171574ef49bc9fee6 Mon Sep 17 00:00:00 2001
+From 2d8cfc119b083908c42fe046e47034a0c9852fe2 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Fri, 23 Oct 2026 15:38:48 +0000
 Subject: [PATCH sched_ext/for-7.5 6/7] selftests/sched_ext: Fix link leaks in

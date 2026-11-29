@@ -1,4 +1,4 @@
-From e9385562f81626db0686c0c34be15b27b45d4d69 Mon Sep 17 00:00:00 2001
+From 432b27cf6b24bb156bdd5b1aba8cef7989cfbd24 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Fri, 23 Oct 2026 17:48:09 +0000
 Subject: [PATCH sched_ext/for-7.5 2/2] selftests/sched_ext: Check that the
@@ -30,7 +30,8 @@ was enabled:
 Check that the scheduler is enabled after attaching in all four, and
 again before the final assertions of the two select_cpu tests. Convert
 minimal to the test context helpers so the new check cannot leak the
-link, and have total_bw destroy its link before failing.
+link, and have total_bw use SCX_CHECK_ENABLED() so that it can destroy
+its link before failing.
 
 reload_loop is left alone: it attaches and detaches from two threads,
 so the state it would read is not stable, and maximal already checks
@@ -41,8 +42,8 @@ Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
  tools/testing/selftests/sched_ext/minimal.c   | 33 +++----------------
  .../selftests/sched_ext/select_cpu_dfl.c      |  3 ++
  .../selftests/sched_ext/select_cpu_dispatch.c |  3 ++
- tools/testing/selftests/sched_ext/total_bw.c  | 21 ++++++++++++
- 4 files changed, 31 insertions(+), 29 deletions(-)
+ tools/testing/selftests/sched_ext/total_bw.c  | 10 ++++++
+ 4 files changed, 20 insertions(+), 29 deletions(-)
 
 diff --git a/tools/testing/selftests/sched_ext/minimal.c b/tools/testing/selftests/sched_ext/minimal.c
 index 89f7261757ff..d400c9eac47c 100644
@@ -139,44 +140,26 @@ index 71c592b40d8b..2556a0d876db 100644
  	return SCX_TEST_PASS;
  }
 diff --git a/tools/testing/selftests/sched_ext/total_bw.c b/tools/testing/selftests/sched_ext/total_bw.c
-index 2af01cee90cc..f7a0f5d692e1 100644
+index 2af01cee90cc..3c4630e8e707 100644
 --- a/tools/testing/selftests/sched_ext/total_bw.c
 +++ b/tools/testing/selftests/sched_ext/total_bw.c
-@@ -253,6 +253,18 @@ static int fetch_verify_total_bw(long *bw_values, int nr_cpus)
- 	return -1;
- }
- 
-+/* Unchanged total_bw can't tell a failed enable from a correct one */
-+static bool sched_enabled(void)
-+{
-+	char buf[16];
-+	const char *state = scx_sched_state(buf, sizeof(buf));
-+
-+	if (state && !strcmp(state, "enabled"))
-+		return true;
-+	SCX_ERR("Scheduler is not enabled (state: %s)", state ?: "unavailable");
-+	return false;
-+}
-+
- static enum scx_test_status setup(void **ctx)
- {
- 	struct total_bw_ctx *test_ctx;
-@@ -320,6 +332,10 @@ static enum scx_test_status run(void *ctx)
+@@ -320,6 +320,11 @@ static enum scx_test_status run(void *ctx)
  		SCX_ERR("Failed to attach scheduler");
  		return SCX_TEST_FAIL;
  	}
-+	if (!sched_enabled()) {
++	/* Unchanged total_bw can't tell a failed enable from a correct one */
++	if (!SCX_CHECK_ENABLED()) {
 +		bpf_link__destroy(link);
 +		return SCX_TEST_FAIL;
 +	}
  
  	fprintf(stderr, "BPF program loaded, reading total_bw values\n");
  	if (fetch_verify_total_bw(loaded_bw, test_ctx->nr_cpus) < 0) {
-@@ -405,6 +421,11 @@ static enum scx_test_status run(void *ctx)
+@@ -405,6 +410,11 @@ static enum scx_test_status run(void *ctx)
  		ret = SCX_TEST_FAIL;
  		goto restore;
  	}
-+	if (!sched_enabled()) {
++	if (!SCX_CHECK_ENABLED()) {
 +		bpf_link__destroy(link);
 +		ret = SCX_TEST_FAIL;
 +		goto restore;

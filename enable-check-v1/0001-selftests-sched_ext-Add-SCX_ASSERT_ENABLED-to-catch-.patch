@@ -1,4 +1,4 @@
-From 1b91738568cec61cd6bf79c804260bd42e9eb3c6 Mon Sep 17 00:00:00 2001
+From d01c3f33e71b2d990e5d37b4b78caa6eb0cc5dae Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Fri, 23 Oct 2026 17:48:09 +0000
 Subject: [PATCH sched_ext/for-7.5 1/2] selftests/sched_ext: Add
@@ -24,18 +24,19 @@ Add SCX_ASSERT_ENABLED(), which fails the test unless
 enable work to finish, and a failed enable flushes the disable before
 returning, so the state is final right after the attach. Tests whose
 BPF side has no uei can also use it to check that their scheduler is
-still alive.
+still alive. SCX_CHECK_ENABLED() does the same check without returning,
+for tests that have to clean up before failing.
 
 Move the state read into scx_sched_state() in util.c so that the runner's
 check for a leftover scheduler shares it.
 
 Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
 ---
- tools/testing/selftests/sched_ext/runner.c   | 13 +++----------
- tools/testing/selftests/sched_ext/scx_test.h | 20 ++++++++++++++++++++
- tools/testing/selftests/sched_ext/util.c     |  9 +++++++++
+ tools/testing/selftests/sched_ext/runner.c   | 13 ++-------
+ tools/testing/selftests/sched_ext/scx_test.h | 29 ++++++++++++++++++++
+ tools/testing/selftests/sched_ext/util.c     |  9 ++++++
  tools/testing/selftests/sched_ext/util.h     |  2 ++
- 4 files changed, 34 insertions(+), 10 deletions(-)
+ 4 files changed, 43 insertions(+), 10 deletions(-)
 
 diff --git a/tools/testing/selftests/sched_ext/runner.c b/tools/testing/selftests/sched_ext/runner.c
 index 9b90ac0fc7b3..92f4e1d51a64 100644
@@ -63,7 +64,7 @@ index 9b90ac0fc7b3..92f4e1d51a64 100644
  
  static enum scx_test_status run_test(const struct scx_test *test)
 diff --git a/tools/testing/selftests/sched_ext/scx_test.h b/tools/testing/selftests/sched_ext/scx_test.h
-index dfcf47c91c53..2b19977e6291 100644
+index dfcf47c91c53..5eed4b2a0b56 100644
 --- a/tools/testing/selftests/sched_ext/scx_test.h
 +++ b/tools/testing/selftests/sched_ext/scx_test.h
 @@ -10,8 +10,10 @@
@@ -77,26 +78,35 @@ index dfcf47c91c53..2b19977e6291 100644
  
  enum scx_test_status {
  	SCX_TEST_PASS = 0,
-@@ -127,6 +129,24 @@ void scx_test_register(struct scx_test *test);
+@@ -127,6 +129,33 @@ void scx_test_register(struct scx_test *test);
  				 (__skel)->data->__uei.msg);			\
  	} while (0)
  
 +/*
-+ * SCX_ASSERT_ENABLED - Fail the test unless the scheduler under test is
-+ * enabled. A root scheduler that fails late in enabling still attaches
-+ * successfully and reports the error through ops.exit(), so a successful
-+ * attach alone doesn't prove the scheduler ran. Attach waits for the
++ * SCX_CHECK_ENABLED - Return whether the scheduler under test is enabled, and
++ * report the state when it isn't. A root scheduler that fails late in enabling
++ * still attaches successfully and reports the error through ops.exit(), so a
++ * successful attach alone doesn't prove the scheduler ran. Attach waits for the
 + * enable to finish, so the state is final right after it. Also catches a
 + * scheduler that died after enabling, for tests without a uei.
 + */
-+#define SCX_ASSERT_ENABLED()							\
-+	do {									\
++#define SCX_CHECK_ENABLED()							\
++	({									\
 +		char __buf[16];							\
 +		const char *__state = scx_sched_state(__buf, sizeof(__buf));	\
++		bool __enabled = __state && !strcmp(__state, "enabled");	\
 +										\
-+		if (!__state || strcmp(__state, "enabled"))			\
-+			SCX_FAIL("Scheduler is not enabled (state: %s)",	\
-+				 __state ?: "unavailable");			\
++		if (!__enabled)							\
++			SCX_ERR("Scheduler is not enabled (state: %s)",		\
++				__state ?: "unavailable");			\
++		__enabled;							\
++	})
++
++/* SCX_ASSERT_ENABLED - Fail the test unless SCX_CHECK_ENABLED() passes */
++#define SCX_ASSERT_ENABLED()							\
++	do {									\
++		if (!SCX_CHECK_ENABLED())					\
++			return SCX_TEST_FAIL;					\
 +	} while (0)
 +
  /*

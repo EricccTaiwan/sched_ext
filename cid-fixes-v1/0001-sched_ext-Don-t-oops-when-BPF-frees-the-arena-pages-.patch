@@ -1,4 +1,4 @@
-From b6f229f9014db19982c6d837a2f77186d674f531 Mon Sep 17 00:00:00 2001
+From 09777791fa365134165c6bab73b6c379cab26b7e Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Mon, 28 Sep 2026 19:12:13 +0000
 Subject: [PATCH sched_ext/for-7.4-fixes 1/2] sched_ext: Don't oops when BPF
@@ -24,19 +24,24 @@ stack. The kernel writes these cmasks on its own on affinity changes,
 task enable, CPU hotplug and caps delivery, so after such a free the
 next write oopses with the rq or hotplug locks held:
 
-  BUG: unable to handle page fault for address: ffffc900f9bb6000
-  RIP: 0010:scx_call_op_set_cpumask+0x2e3/0x800
+  BUG: unable to handle page fault for address: ffffc9003dc8d000
+  RIP: 0010:scx_cmask_ref_init_kern+0x4c/0x350
   Call Trace:
-   __set_cpus_allowed_ptr_locked+0x411/0x7b0
+   scx_call_op_set_cpumask+0x38f/0x810
+   __set_cpus_allowed_ptr_locked+0x486/0x880
    __set_cpus_allowed_ptr+0x17f/0x260
    __sched_setaffinity+0x11e/0x290
-   sched_setaffinity+0x3ba/0x520
+   sched_setaffinity+0x30b/0x460
 
 Access these cmasks with copy_{from,to}_kernel_nofault() and abort the
 scheduler with scx_error() when a page is gone, as with any other
-scheduler bug. If BPF touches the freed page first, arena fault recovery
-maps its scratch page there and the kernel's later accesses land on it,
-which doesn't need handling either.
+scheduler bug. If a kfunc called from a BPF program faults on the freed
+page first, arena fault recovery maps its scratch page there and the
+kernel's later accesses land on it, which doesn't need handling either.
+
+The sub_caps_updated output now takes its header from cu->cmask, which
+has the same shard geometry and is not reachable from BPF, so
+pshard->base is no longer used. Drop it.
 
 The set_cmask scratch has been in the arena since v7.2, while the online
 mask and the sub_caps_updated output only exist in v7.3. A v7.2.y
@@ -46,21 +51,20 @@ Fixes: abdc2516f100 ("sched_ext: Convert ops.set_cmask() to arena-resident cmask
 Fixes: 5f2a9a4c2e6c ("sched_ext: Add coalescing sub_caps_updated() notifier for sub-schedulers")
 Fixes: a9e3760b0838 ("sched_ext: Maintain an online cid mask in the scheduler arena")
 Cc: stable@vger.kernel.org # v7.2+
-Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
 ---
- kernel/sched/ext/cid.c      | 122 ++++++++++++++++++++++++++++++++----
+ kernel/sched/ext/cid.c      | 126 ++++++++++++++++++++++++++++++++----
  kernel/sched/ext/cid.h      |  11 ++--
  kernel/sched/ext/ext.c      |  29 +++++----
- kernel/sched/ext/internal.h |   4 +-
- kernel/sched/ext/sub.c      |  16 ++---
- 5 files changed, 146 insertions(+), 36 deletions(-)
+ kernel/sched/ext/internal.h |  11 ++--
+ kernel/sched/ext/sub.c      |  17 +++--
+ 5 files changed, 153 insertions(+), 41 deletions(-)
 
 diff --git a/kernel/sched/ext/cid.c b/kernel/sched/ext/cid.c
-index 20e40e3fe8ff..0b046e995f12 100644
+index 0cc397055f57..cff60f8bb9c6 100644
 --- a/kernel/sched/ext/cid.c
 +++ b/kernel/sched/ext/cid.c
-@@ -1063,6 +1063,95 @@ int scx_cmask_ref_init(struct scx_sched *sch, const struct scx_cmask *src,
+@@ -1069,6 +1069,102 @@ int scx_cmask_ref_init(struct scx_sched *sch, const struct scx_cmask *src,
  	return 0;
  }
  
@@ -69,9 +73,10 @@ index 20e40e3fe8ff..0b046e995f12 100644
 + * scratch. BPF can free the backing pages at any time with
 + * bpf_arena_free_pages(), and arena fault recovery only covers accesses made
 + * with a BPF prog on the stack. Access these cmasks with the nofault helpers
-+ * below so that a freed page fails with -EFAULT instead of oopsing. If BPF
-+ * touches the freed page first, the fault recovery maps the arena's scratch
-+ * page there and later kernel accesses land on it without failing.
++ * below so that a freed page fails with -EFAULT instead of oopsing. If a kfunc
++ * called from a BPF prog faults on the freed page first, the fault recovery
++ * maps the arena's scratch page there and later kernel accesses land on it
++ * without failing.
 + */
 +static int arena_read_u64(const u64 *p, u64 *val)
 +{
@@ -88,6 +93,16 @@ index 20e40e3fe8ff..0b046e995f12 100644
 +	return copy_to_kernel_nofault(p, &val, sizeof(val));
 +}
 +
++/* Rewrite @m's header from trusted geometry, -EFAULT if its page is gone */
++static int arena_cmask_set_header(struct scx_cmask *m, u32 base, u32 nr_cids)
++{
++	if (arena_write_u32(&m->base, base) ||
++	    arena_write_u32(&m->nr_cids, nr_cids) ||
++	    arena_write_u32(&m->alloc_words, SCX_CMASK_NR_WORDS(nr_cids)))
++		return -EFAULT;
++	return 0;
++}
++
 +/**
 + * scx_arena_cmask_init - Initialize a kernel-owned arena cmask
 + * @m: kernel address of the cmask, storage sized for @nr_cids
@@ -101,9 +116,7 @@ index 20e40e3fe8ff..0b046e995f12 100644
 +{
 +	u32 wi, nr_words = SCX_CMASK_NR_WORDS(nr_cids);
 +
-+	if (arena_write_u32(&m->base, base) ||
-+	    arena_write_u32(&m->nr_cids, nr_cids) ||
-+	    arena_write_u32(&m->alloc_words, nr_words))
++	if (arena_cmask_set_header(m, base, nr_cids))
 +		return -EFAULT;
 +
 +	for (wi = 0; wi < nr_words; wi++)
@@ -144,9 +157,7 @@ index 20e40e3fe8ff..0b046e995f12 100644
 + */
 +int scx_arena_cmask_copy(struct scx_cmask *dst, const struct scx_cmask *src)
 +{
-+	if (arena_write_u32(&dst->base, src->base) ||
-+	    arena_write_u32(&dst->nr_cids, src->nr_cids) ||
-+	    arena_write_u32(&dst->alloc_words, SCX_CMASK_NR_WORDS(src->nr_cids)) ||
++	if (arena_cmask_set_header(dst, src->base, src->nr_cids) ||
 +	    copy_to_kernel_nofault(dst->bits, src->bits,
 +				   scx_cmask_nr_used_words(src) * sizeof(u64)))
 +		return -EFAULT;
@@ -156,7 +167,7 @@ index 20e40e3fe8ff..0b046e995f12 100644
  /**
   * scx_cmask_ref_init_kern - Bind a scx_cmask_ref to a kernel-owned cmask
   * @sch: scheduler the cmask belongs to
-@@ -1075,15 +1164,20 @@ int scx_cmask_ref_init(struct scx_sched *sch, const struct scx_cmask *src,
+@@ -1081,15 +1177,17 @@ int scx_cmask_ref_init(struct scx_sched *sch, const struct scx_cmask *src,
   * read from @m's header, so a concurrent BPF write to the header can't steer
   * later sizing or offsets. Rewrite the header from the trusted geometry and
   * bind @ref to it.
@@ -170,19 +181,16 @@ index 20e40e3fe8ff..0b046e995f12 100644
 +			    u32 base, u32 nr_cids, struct scx_cmask_ref *ref)
  {
  	s32 *cid_to_shard;
-+	int ret = 0;
++	int ret;
  
 -	WRITE_ONCE(m->base, base);
 -	WRITE_ONCE(m->nr_cids, nr_cids);
 -	WRITE_ONCE(m->alloc_words, SCX_CMASK_NR_WORDS(nr_cids));
-+	if (arena_write_u32(&m->base, base) ||
-+	    arena_write_u32(&m->nr_cids, nr_cids) ||
-+	    arena_write_u32(&m->alloc_words, SCX_CMASK_NR_WORDS(nr_cids)))
-+		ret = -EFAULT;
++	ret = arena_cmask_set_header(m, base, nr_cids);
  
  	ref->sch = sch;
  	ref->src = m;
-@@ -1096,6 +1190,8 @@ void scx_cmask_ref_init_kern(struct scx_sched *sch, struct scx_cmask *m,
+@@ -1102,6 +1200,8 @@ void scx_cmask_ref_init_kern(struct scx_sched *sch, struct scx_cmask *m,
  		ref->shard_end = cid_to_shard[base + nr_cids - 1] + 1;
  	else
  		ref->shard_end = ref->shard_first;
@@ -191,7 +199,7 @@ index 20e40e3fe8ff..0b046e995f12 100644
  }
  
  /**
-@@ -1186,19 +1282,19 @@ void scx_cmask_ref_copy(const struct scx_cmask_ref *ref, const struct scx_cmask
+@@ -1192,19 +1292,19 @@ void scx_cmask_ref_copy(const struct scx_cmask_ref *ref, const struct scx_cmask
   * @cpumask: cpus to translate into cids
   *
   * Write @ref's active range one word at a time, setting each cid's bit when
@@ -217,7 +225,7 @@ index 20e40e3fe8ff..0b046e995f12 100644
  
  	nr_words = (base + nr_cids - 1) / 64 - base / 64 + 1;
  	for (wi = 0; wi < nr_words; wi++) {
-@@ -1214,8 +1310,10 @@ void scx_cmask_ref_from_cpumask(const struct scx_cmask_ref *ref,
+@@ -1220,8 +1320,10 @@ void scx_cmask_ref_from_cpumask(const struct scx_cmask_ref *ref,
  			if (cpumask_test_cpu(__scx_cid_to_cpu(cid), cpumask))
  				word |= BIT_U64(bit);
  		}
@@ -255,10 +263,10 @@ index 709afbfb97c6..0e2f02cf9d52 100644
  
  #endif /* _KERNEL_SCHED_EXT_CID_H */
 diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
-index 4b7d2602b4d4..294d378fed34 100644
+index a4a93ed97f7b..775b20f26589 100644
 --- a/kernel/sched/ext/ext.c
 +++ b/kernel/sched/ext/ext.c
-@@ -517,7 +517,7 @@ DEFINE_STATIC_KEY_FALSE(__scx_is_cid_type);
+@@ -551,7 +551,7 @@ DEFINE_STATIC_KEY_FALSE(__scx_is_cid_type);
   * The scratch lives in BPF-writable arena memory and its header can't be
   * trusted, so it is rewritten from kernel geometry rather than read. Caller
   * must hold an rq lock so this cpu is the sole kernel writer for as long as the
@@ -267,7 +275,7 @@ index 4b7d2602b4d4..294d378fed34 100644
   */
  static struct scx_cmask *scx_fill_cmask_scratch(struct scx_sched *sch,
  						const struct cpumask *cpumask)
-@@ -525,8 +525,9 @@ static struct scx_cmask *scx_fill_cmask_scratch(struct scx_sched *sch,
+@@ -559,8 +559,9 @@ static struct scx_cmask *scx_fill_cmask_scratch(struct scx_sched *sch,
  	struct scx_cmask *kern_va = *this_cpu_ptr(sch->set_cmask_scratch);
  	struct scx_cmask_ref ref;
  
@@ -279,7 +287,7 @@ index 4b7d2602b4d4..294d378fed34 100644
  	return kern_va;
  }
  
-@@ -4217,9 +4218,8 @@ static void handle_hotplug(struct rq *rq, bool online)
+@@ -4446,9 +4447,8 @@ static void handle_hotplug(struct rq *rq, bool online)
  			list_for_each_entry(pos, &scx_sched_all, all) {
  				struct scx_cmask *mask = pos->online_cmask;
  
@@ -291,7 +299,7 @@ index 4b7d2602b4d4..294d378fed34 100644
  			}
  		}
  	}
-@@ -6024,7 +6024,7 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
+@@ -6240,7 +6240,7 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
  				    SCX_CMASK_NR_WORDS(num_possible_cpus()));
  	struct scx_cmask *online;
  	struct scx_cmask_ref ref;
@@ -300,7 +308,7 @@ index 4b7d2602b4d4..294d378fed34 100644
  
  	/* hotplug stays excluded until the online mask is published */
  	lockdep_assert_cpus_held();
-@@ -6042,7 +6042,9 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
+@@ -6258,7 +6258,9 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
  		*slot = scx_arena_alloc(sch, size);
  		if (!*slot)
  			return -ENOMEM;
@@ -311,7 +319,7 @@ index 4b7d2602b4d4..294d378fed34 100644
  	}
  
  	/* pack the online mask alongside the scratch masks */
-@@ -6051,8 +6053,12 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
+@@ -6267,8 +6269,12 @@ s32 scx_alloc_kern_arena_objs(struct scx_sched *sch)
  		return -ENOMEM;
  
  	scoped_guard(rcu) {
@@ -326,7 +334,7 @@ index 4b7d2602b4d4..294d378fed34 100644
  	}
  	sch->online_cmask = online;
  
-@@ -11378,7 +11384,8 @@ __bpf_kfunc u32 scx_bpf_nr_online_cids(void)
+@@ -11807,7 +11813,8 @@ __bpf_kfunc u32 scx_bpf_nr_online_cids(void)
   * Return a kernel-maintained cmask covering [0, scx_bpf_nr_cids()), or NULL if
   * the calling program is not associated with a live cid-form scheduler or the
   * mask is not allocated yet, as in ops.init_cids(). Treat the mask as read-only
@@ -337,10 +345,26 @@ index 4b7d2602b4d4..294d378fed34 100644
   * ops.cid_online/offline() runs for it. The pointer is valid from ops.init()
   * through ops.exit(). Root ops.init() runs with hotplug excluded. Other
 diff --git a/kernel/sched/ext/internal.h b/kernel/sched/ext/internal.h
-index 80c746054ce7..b9499e6c7a13 100644
+index c77f62cd7bc9..8113389634cc 100644
 --- a/kernel/sched/ext/internal.h
 +++ b/kernel/sched/ext/internal.h
-@@ -1728,7 +1728,9 @@ struct scx_sched {
+@@ -1693,12 +1693,11 @@ struct scx_pshard {
+ 	) caps[__SCX_NR_CAPS];
+ 
+ 	/*
+-	 * Shard geometry captured at alloc. cmask_arena_out's own header is
++	 * Shard size captured at alloc. cmask_arena_out's own header is
+ 	 * bpf-writable and the live shard range can change before the
+-	 * rcu-deferred free, so re-init and size cmask_arena_out from these
+-	 * trusted copies instead.
++	 * rcu-deferred free, so size cmask_arena_out from this trusted copy
++	 * instead.
+ 	 */
+-	u32			base;
+ 	u32			nr_cids;
+ };
+ #endif
+@@ -1735,7 +1734,9 @@ struct scx_sched {
  	/*
  	 * Per-CPU arena cmask the kernel fills from a task's cpumask and hands
  	 * to ops_cid.enable() and ops_cid.set_cmask(). The stored pointers are
@@ -352,10 +376,18 @@ index 80c746054ce7..b9499e6c7a13 100644
  	struct scx_cmask * __percpu *set_cmask_scratch;
  	struct scx_cmask *online_cmask;
 diff --git a/kernel/sched/ext/sub.c b/kernel/sched/ext/sub.c
-index f7f33fd0c5e9..1053b1cf0a33 100644
+index 7c069a289766..05a988c931e8 100644
 --- a/kernel/sched/ext/sub.c
 +++ b/kernel/sched/ext/sub.c
-@@ -361,13 +361,12 @@ static struct scx_pshard *alloc_pshard(struct scx_sched *sch, s32 shard_idx, s32
+@@ -349,7 +349,6 @@ static struct scx_pshard *alloc_pshard(struct scx_sched *sch, s32 shard_idx, s32
+ 
+ 	raw_spin_lock_init(&pshard->lock);
+ 	pshard->sch = sch;
+-	pshard->base = shard->base_cid;
+ 	pshard->nr_cids = shard->nr_cids;
+ 
+ 	for (i = 0; i < __SCX_NR_CAPS; i++)
+@@ -361,13 +360,12 @@ static struct scx_pshard *alloc_pshard(struct scx_sched *sch, s32 shard_idx, s32
  	__scx_cmask_init(&cu->cmask, shard->base_cid, shard->nr_cids, SCX_CID_SHARD_MAX_CPUS);
  
  	cu->cmask_arena_out = scx_arena_alloc(sch, cmask_size);
@@ -371,7 +403,7 @@ index f7f33fd0c5e9..1053b1cf0a33 100644
  	return pshard;
  }
  
-@@ -985,6 +984,7 @@ static void caps_updated_deliver(struct list_head *to_deliver)
+@@ -1002,6 +1000,7 @@ static void caps_updated_deliver(struct list_head *to_deliver)
  
  		while (true) {
  			u64 caps = 0;
@@ -379,7 +411,7 @@ index f7f33fd0c5e9..1053b1cf0a33 100644
  
  			/*
  			 * During enable, has_op is set after ops.sub_attach(),
-@@ -996,12 +996,8 @@ static void caps_updated_deliver(struct list_head *to_deliver)
+@@ -1013,12 +1012,8 @@ static void caps_updated_deliver(struct list_head *to_deliver)
  			scoped_guard (raw_spinlock, &cu->lock) {
  				if (cu->caps && SCX_HAS_OP(sch, sub_caps_updated) &&
  				    likely(!READ_ONCE(sch->aborting))) {
@@ -393,7 +425,7 @@ index f7f33fd0c5e9..1053b1cf0a33 100644
  					scx_cmask_clear(&cu->cmask);
  					cu->caps = 0;
  				} else {
-@@ -1010,6 +1006,10 @@ static void caps_updated_deliver(struct list_head *to_deliver)
+@@ -1027,6 +1022,10 @@ static void caps_updated_deliver(struct list_head *to_deliver)
  			}
  			if (!caps)
  				break;

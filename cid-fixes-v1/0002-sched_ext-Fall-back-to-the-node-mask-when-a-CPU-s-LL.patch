@@ -1,4 +1,4 @@
-From 698148e95d70fad2b10ddc5ee449e0e568ed4a48 Mon Sep 17 00:00:00 2001
+From 68572ac77ddb5fbe2c125c624ec7a94b93fe0291 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Mon, 28 Sep 2026 19:26:07 +0000
 Subject: [PATCH sched_ext/for-7.4-fixes 2/2] sched_ext: Fall back to the node
@@ -13,15 +13,16 @@ Cc: David Vernet <void@manifault.com>,
     linux-kernel@vger.kernel.org
 
 cpu_llc_mask() trusts the last cacheinfo leaf of a CPU as soon as the
-leaves are allocated. When cache detection fails, e.g. on arm64 or
-riscv with DT or ACPI cache descriptions cacheinfo can't use, the leaves
-stay allocated but the CPU's shared_cpu_map is left empty. If the
-topology walk in scx_cid_init() picks that CPU to represent its LLC, the
-LLC doesn't contain the CPU and the WARN_ON_ONCE() containment check
-fails. With a detection failure injected for CPU 0 on x86:
+leaves are allocated. When cache detection fails after allocating them,
+e.g. on riscv when the DT describes a cache level without a cache size
+or cache-unified property, the leaves stay allocated but the CPU's
+shared_cpu_map is left empty. If the topology walk in scx_cid_init()
+picks that CPU to represent its LLC, the LLC doesn't contain the CPU and
+the WARN_ON_ONCE() containment check fails. With a detection failure
+injected for CPU 0 on x86:
 
   cacheinfo: Unable to detect cache hierarchy for CPU 0
-  WARNING: kernel/sched/ext/cid.c:267 at scx_cid_init+0x148c/0x2050
+  WARNING: kernel/sched/ext/cid.c:273 at scx_cid_init+0x14f3/0x20e0
   sched_ext: minimal: scx_root_enable() failed (-22)
 
 scx_cid_init() runs for every root scheduler, cpu-form ones included,
@@ -33,14 +34,13 @@ for CPUs without cacheinfo.
 
 Fixes: e9b55af47edf ("sched_ext: Add topological CPU IDs (cids)")
 Cc: stable@vger.kernel.org # v7.2+
-Assisted-by: Claude:claude-opus-5-5
 Signed-off-by: Cheng-Yang Chou <yphbchou0911@gmail.com>
 ---
  kernel/sched/ext/cid.c | 21 +++++++++++++--------
  1 file changed, 13 insertions(+), 8 deletions(-)
 
 diff --git a/kernel/sched/ext/cid.c b/kernel/sched/ext/cid.c
-index 0b046e995f12..a5150d05d2f4 100644
+index cff60f8bb9c6..a6677e002638 100644
 --- a/kernel/sched/ext/cid.c
 +++ b/kernel/sched/ext/cid.c
 @@ -35,19 +35,24 @@ static struct scx_cid_tables *scx_cid_tables;	/* used only during alloc/free */
@@ -75,7 +75,7 @@ index 0b046e995f12..a5150d05d2f4 100644
  }
  
  /*
-@@ -393,7 +398,7 @@ s32 scx_cid_init(struct scx_sched *sch)
+@@ -399,7 +404,7 @@ s32 scx_cid_init(struct scx_sched *sch)
  	}
  
  	if (!cpumask_empty(llc_fallback))

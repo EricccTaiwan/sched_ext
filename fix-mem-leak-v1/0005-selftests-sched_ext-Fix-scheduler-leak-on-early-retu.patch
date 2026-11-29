@@ -1,4 +1,4 @@
-From 582b07e419b649008100b2f3ac15309692065db9 Mon Sep 17 00:00:00 2001
+From 628a47cb31f9063a1dff03a68851d0bcdc3bc179 Mon Sep 17 00:00:00 2001
 From: Cheng-Yang Chou <yphbchou0911@gmail.com>
 Date: Fri, 25 Sep 2026 04:11:35 +0000
 Subject: [PATCH sched_ext/for-7.5 5/7] selftests/sched_ext: Fix scheduler leak
